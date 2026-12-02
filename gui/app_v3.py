@@ -649,18 +649,36 @@ class App:
         frame.pack(fill=tk.BOTH, expand=True)
         private = tk.BooleanVar(dialog, True)
         groups = tk.BooleanVar(dialog, True)
-        days = tk.IntVar(dialog, 90)
+        range_choice = tk.StringVar(dialog, '90')
+        custom_days = tk.StringVar(dialog)
         own_only = tk.BooleanVar(dialog, False)
         own_id = tk.StringVar(dialog, self.account_username)
         fmt = tk.StringVar(dialog, 'TXT')
         ttk.Label(frame, text="会话类型").grid(row=0, column=0, sticky='w', pady=4)
         ttk.Checkbutton(frame, text="私聊", variable=private).grid(row=0, column=1, sticky='w')
         ttk.Checkbutton(frame, text="群聊", variable=groups).grid(row=0, column=2, sticky='w')
-        ttk.Label(frame, text="消息时间").grid(row=1, column=0, sticky='w', pady=4)
-        for column, count in enumerate((90, 180), 1):
-            ttk.Radiobutton(frame, text=f"最近 {count} 天", value=count, variable=days).grid(
-                row=1, column=column, sticky='w',
+        ttk.Label(frame, text="消息时间").grid(row=1, column=0, sticky='nw', pady=(5, 0))
+        ranges = ttk.Frame(frame)
+        ranges.grid(row=1, column=1, columnspan=2, sticky='w', pady=4)
+        for index, count in enumerate((90, 180, 360, 720)):
+            ttk.Radiobutton(ranges, text=f"最近 {count} 天", value=str(count), variable=range_choice).grid(
+                row=index // 2, column=index % 2, sticky='w', padx=(0, 14), pady=2,
             )
+        custom_row = ttk.Frame(ranges)
+        custom_row.grid(row=2, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        custom_entry = ttk.Entry(custom_row, textvariable=custom_days, width=8, state='disabled')
+
+        def toggle_custom_days(*_):
+            enabled = range_choice.get() == 'custom'
+            custom_entry.config(state='normal' if enabled else 'disabled')
+            if enabled:
+                custom_entry.focus_set()
+
+        ttk.Radiobutton(custom_row, text="自定义天数", value='custom',
+                        variable=range_choice).pack(side=tk.LEFT, padx=(0, 7))
+        custom_entry.pack(side=tk.LEFT)
+        ttk.Label(custom_row, text="天").pack(side=tk.LEFT, padx=(5, 0))
+        range_choice.trace_add('write', toggle_custom_days)
         own_entry = ttk.Entry(frame, textvariable=own_id, width=26, state='disabled')
         ttk.Checkbutton(
             frame, text="仅本人发送", variable=own_only,
@@ -682,7 +700,17 @@ class App:
                 messagebox.showwarning("批量导出", "请填写本人微信 ID", parent=dialog)
                 own_entry.focus_set()
                 return
-            options = days.get(), fmt.get().lower(), own_only.get(), own_id.get()
+            choice = range_choice.get()
+            entered_days = custom_days.get().strip() if choice == 'custom' else choice
+            try:
+                day_count = int(entered_days) if entered_days.isdecimal() else 0
+            except ValueError:
+                day_count = 0
+            if day_count < 1:
+                messagebox.showwarning("批量导出", "请输入大于 0 的整数天数。", parent=dialog)
+                custom_entry.focus_set()
+                return
+            options = day_count, fmt.get().lower(), own_only.get(), own_id.get()
             frame.destroy()
             dialog.grab_release()
             self.run_batch_export(dialog, selected, options)

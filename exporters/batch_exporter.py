@@ -86,7 +86,7 @@ def _message_pages(client, identifier, page_size, cancelled):
 def export_all(client, sessions, output_dir, days, fmt, names, progress, cancelled, on_error,
                *, own_only=False, own_id='', now=None, page_size=500):
     """在一个独立目录中写出每个有匹配消息的会话，导出期间只保留少量页面。"""
-    if days not in (90, 180) or fmt not in ('txt', 'json'):
+    if type(days) is not int or days < 1 or fmt not in ('txt', 'json'):
         raise ValueError('不支持的批量导出时间范围或格式')
     own_id = own_id.strip().casefold()
     if own_only and not own_id:
