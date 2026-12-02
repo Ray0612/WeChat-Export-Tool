@@ -1,9 +1,17 @@
 # -*- coding: utf-8 -*-
 """日志记录系统 — 写入 txt 文件，同时支持控制台输出"""
-import os, datetime, traceback, sys
+import os, datetime, traceback, sys, re
 
 _LOG_FILE = None
 _LOG_TO_CONSOLE = False
+_LISTENER = None
+_KEY_PATTERN = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])', re.IGNORECASE)
+
+
+def set_listener(listener):
+    """接收日志事件的可选回调，由调用方负责切换到 GUI 主线程。"""
+    global _LISTENER
+    _LISTENER = listener
 
 
 def init(log_dir: str):
@@ -37,6 +45,7 @@ def error(tag: str, msg: str = ''):
 def _write(level: str, tag: str, msg: str):
     global _LOG_FILE
     ts = datetime.datetime.now().strftime('%H:%M:%S')
+    msg = _KEY_PATTERN.sub('[已隐藏密钥]', str(msg))
     line = f"[{ts}] [{level}] [{tag}] {msg}\n"
     # 写入文件
     if _LOG_FILE:
@@ -48,6 +57,8 @@ def _write(level: str, tag: str, msg: str):
     # 控制台
     if _LOG_TO_CONSOLE:
         print(line.rstrip())
+    if _LISTENER is not None:
+        _LISTENER((ts, level, tag, msg))
 
 
 def except_hook(exc_type, exc_value, exc_tb):

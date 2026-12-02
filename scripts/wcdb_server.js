@@ -43,32 +43,51 @@ try {
     process.exit(1);
 }
 
-// ── 找 session.db ──
-function find(folder) {
-    if (!folder) return null;
+// ── 找 session.db 并从实际目录结构识别账号 ──
+function dbStorageFor(sessionDb) {
+    const sessionDir = path.dirname(sessionDb);
+    const storageDir = path.dirname(sessionDir);
+    return path.basename(sessionDir).toLowerCase() === 'session' &&
+        path.basename(storageDir).toLowerCase() === 'db_storage' ? storageDir : null;
+}
+
+function findSessionDb(folder) {
+    const candidate = path.join(folder, 'session.db');
+    if (!legacy || dbStorageFor(candidate)) {
+        try {
+            if (fs.statSync(candidate).isFile()) return candidate;
+        } catch (e) {}
+    }
+
+    let entries;
     try {
-        for (const e of fs.readdirSync(folder)) {
-            const full = path.join(folder, e);
-            if (e === 'session.db' && !full.includes('-wal')) return full;
-            if (fs.statSync(full).isDirectory()) {
-                const r = find(full);
-                if (r) return r;
-            }
-        }
-    } catch(e) {}
+        entries = fs.readdirSync(folder, { withFileTypes: true });
+    } catch (e) {
+        return null;
+    }
+    for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const found = findSessionDb(path.join(folder, entry.name));
+        if (found) return found;
+    }
     return null;
 }
 
 let sessionDb = null;
 for (const dir of COMMON_DIRS) {
-    sessionDb = find(dir);
+    sessionDb = findSessionDb(path.resolve(dir));
     if (sessionDb) break;
 }
-if (!sessionDb) { console.error('DB_NOT_FOUND'); process.exit(1); }
+if (!sessionDb) {
+    const wanted = legacy ? 'db_storage/session/session.db' : 'session.db';
+    console.error('DB_NOT_FOUND: 未找到 ' + wanted + '；请选择微信数据目录。');
+    process.exit(1);
+}
 
-// v1.2: 计算账号目录 (往上走到 wxid_* 目录)
-let accountDir = '';
-if (sessionDb) {
+const dbStorage = dbStorageFor(sessionDb);
+let accountDir = dbStorage ? path.dirname(dbStorage) : '';
+if (!accountDir) {
+    // 新版 DLL 也支持其他布局；保留这些布局原有的账号目录识别。
     let d = path.dirname(sessionDb);
     while (d && d !== path.dirname(d)) {
         if (path.basename(d).startsWith('wxid_')) {
@@ -82,7 +101,51 @@ if (sessionDb) {
 // 旧版 wcdb_api.dll 只在 session.db 同目录找 message_*.db，且路径含中文会失败
 function isAscii(s) { return /^[\x00-\x7F]*$/.test(s); }
 
-function pickFlatDir() {
+let FLAT_DIR = '';
+
+function cleanupFlat() {
+    if (!FLAT_DIR) return;
+    try { fs.rmSync(FLAT_DIR, { recursive: true, force: true }); } catch(e) {}
+}
+
+// 尽早注册清理逻辑，确保暂存阶段失败时也能清理。
+process.on('exit', cleanupFlat);
+process.on('SIGTERM', () => { cleanupFlat(); process.exit(0); });
+process.on('SIGINT', () => { cleanupFlat(); process.exit(0); });
+process.stdout.on('error', () => process.exit(0));
+process.stderr.on('error', () => {});
+
+function collectStageFiles(dbStorage) {
+    const files = [];
+    const add = (src, name) => {
+        if (fs.existsSync(src) && fs.statSync(src).isFile()) files.push([src, name]);
+    };
+
+    for (const name of ['session.db', 'session.db-wal', 'session.db-shm']) {
+        add(path.join(dbStorage, 'session', name), name);
+    }
+    for (const name of ['contact.db', 'contact.db-wal', 'contact.db-shm']) {
+        add(path.join(dbStorage, 'contact', name), name);
+    }
+
+    const msgDir = path.join(dbStorage, 'message');
+    if (fs.existsSync(msgDir)) {
+        for (const name of fs.readdirSync(msgDir).sort()) {
+            if (/^message_.*\.db(?:-wal|-shm)?$/i.test(name)) {
+                add(path.join(msgDir, name), name);
+            }
+        }
+    }
+    return files;
+}
+
+function freeBytesFor(dir) {
+    if (typeof fs.statfsSync !== 'function') return Number.MAX_SAFE_INTEGER;
+    const stat = fs.statfsSync(dir);
+    return Number(stat.bavail) * Number(stat.bsize);
+}
+
+function pickFlatDir(requiredBytes) {
     const suffix = String(process.pid);
     const cands = [
         process.env.TEMP ? path.join(process.env.TEMP, 'wx_export_flat_' + suffix) : '',
@@ -90,33 +153,66 @@ function pickFlatDir() {
         'C:\\wx_export_flat_' + suffix,
         'D:\\wx_export_flat_' + suffix,
     ].filter(Boolean);
-    for (const c of cands) if (isAscii(c)) return c;
-    throw new Error('找不到纯 ASCII 的暂存目录');
+    const safety = Math.max(1024 * 1024 * 1024, Math.ceil(requiredBytes * 0.1));
+    const needed = requiredBytes + safety;
+    const usable = [];
+    for (const candidate of [...new Set(cands)]) {
+        if (!isAscii(candidate)) continue;
+        const parent = path.dirname(candidate);
+        try {
+            fs.accessSync(parent, fs.constants.W_OK);
+            usable.push({ path: candidate, free: freeBytesFor(parent) });
+        } catch(e) {}
+    }
+    usable.sort((a, b) => b.free - a.free);
+    const selected = usable.find(c => c.free >= needed);
+    if (selected) return selected.path;
+    const best = usable[0];
+    const available = best ? Math.floor(best.free / 1024 / 1024) + ' MB' : '0 MB';
+    const required = Math.ceil(needed / 1024 / 1024) + ' MB';
+    throw new Error(`暂存空间不足（需要 ${required}，最大可用 ${available}）`);
 }
 
-let FLAT_DIR = '';
+function copyFileWithProgress(src, dst, progress) {
+    const buffer = Buffer.allocUnsafe(8 * 1024 * 1024);
+    const source = fs.openSync(src, 'r');
+    let target = null;
+    try {
+        target = fs.openSync(dst, 'w');
+        while (true) {
+            const read = fs.readSync(source, buffer, 0, buffer.length, null);
+            if (!read) break;
+            let written = 0;
+            while (written < read) {
+                const count = fs.writeSync(target, buffer, written, read - written);
+                if (!count) throw new Error('写入暂存数据库失败: ' + dst);
+                written += count;
+            }
+            progress.done += read;
+            process.stdout.write(`STAGING_PROGRESS:${progress.done}:${progress.total}\n`);
+        }
+    } finally {
+        if (target !== null) fs.closeSync(target);
+        fs.closeSync(source);
+    }
+}
 
-function stageFlat(accDir) {
-    const dbStorage = path.join(accDir, 'db_storage');
+function stageFlat(dbStorage) {
     if (!fs.existsSync(dbStorage)) throw new Error('db_storage 不存在: ' + dbStorage);
-    const flat = pickFlatDir();
+    const files = collectStageFiles(dbStorage);
+    if (!files.some(([, name]) => name === 'session.db')) {
+        throw new Error('session.db 不存在: ' + dbStorage);
+    }
+    const total = files.reduce((sum, [src]) => sum + fs.statSync(src).size, 0);
+    process.stdout.write(`STAGING_PLAN:${total}\n`);
+    const flat = pickFlatDir(total);
     FLAT_DIR = flat;
+    process.stdout.write(`STAGING_DIR:${flat}\n`);
     fs.rmSync(flat, { recursive: true, force: true });
     fs.mkdirSync(flat, { recursive: true });
-
-    const pairs = [
-        [path.join(dbStorage, 'session', 'session.db'), path.join(flat, 'session.db')],
-        [path.join(dbStorage, 'session', 'session.db-wal'), path.join(flat, 'session.db-wal')],
-        [path.join(dbStorage, 'session', 'session.db-shm'), path.join(flat, 'session.db-shm')],
-        [path.join(dbStorage, 'contact', 'contact.db'), path.join(flat, 'contact.db')],
-    ];
-    for (const [s, d] of pairs) if (fs.existsSync(s)) fs.copyFileSync(s, d);
-
-    const msgDir = path.join(dbStorage, 'message');
-    if (fs.existsSync(msgDir)) {
-        for (const f of fs.readdirSync(msgDir)) {
-            if (/^message_.*\.db$/i.test(f)) fs.copyFileSync(path.join(msgDir, f), path.join(flat, f));
-        }
+    const progress = { done: 0, total };
+    for (const [src, name] of files) {
+        copyFileWithProgress(src, path.join(flat, name), progress);
     }
     return path.join(flat, 'session.db');
 }
@@ -124,7 +220,7 @@ function stageFlat(accDir) {
 let openDb = sessionDb;
 if (legacy) {
     try {
-        openDb = stageFlat(accountDir);
+        openDb = stageFlat(dbStorage);
         console.error('STAGING_OK:' + openDb);
     } catch(e) {
         console.error('STAGING_FAIL:' + e.message);
@@ -154,13 +250,18 @@ if (oa(openDb, key, h) !== 0) { console.error('OPEN_FAIL:' + openDb); process.ex
 
 // ── HTTP 服务 ──
 http.createServer((req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     const p = req.url.split('/').filter(Boolean);
     const a = p[0] || '';
 
     try {
         if (a === 'ping') { res.end('pong'); return; }
+
+        if (a === 'account') {
+            const username = accountDir ? path.basename(accountDir).replace(/_[0-9a-f]{4}$/i, '') : '';
+            res.end(JSON.stringify({username}));
+            return;
+        }
 
         if (a === 'sessions') {
             const out = [null]; gs(h[0], out);
@@ -169,7 +270,14 @@ http.createServer((req, res) => {
         }
 
         if (a === 'messages') {
-            const out = [null]; gm(h[0], p[1], parseInt(p[2]||'200'), parseInt(p[3]||'0'), out);
+            const out = [null];
+            const rc = gm(h[0], decodeURIComponent(p[1]), parseInt(p[2]||'200'), parseInt(p[3]||'0'), out);
+            if (rc !== 0) {
+                if (out[0]) fs2(out[0]);
+                res.statusCode = 500;
+                res.end(JSON.stringify({error: 'wcdb_get_messages: ' + rc}));
+                return;
+            }
             let raw = out[0] ? koffi.decode(out[0], 'char', -1) : '[]';
             if (out[0]) fs2(out[0]);
             // ZSTD 解压
@@ -197,7 +305,13 @@ http.createServer((req, res) => {
         }
 
         if (a === 'count') {
-            const cnt = [0]; gc(h[0], p[1], cnt);
+            const cnt = [0];
+            const rc = gc(h[0], decodeURIComponent(p[1]), cnt);
+            if (rc !== 0) {
+                res.statusCode = 500;
+                res.end(JSON.stringify({error: 'wcdb_get_message_count: ' + rc}));
+                return;
+            }
             res.end(String(cnt[0])); return;
         }
 
@@ -205,9 +319,17 @@ http.createServer((req, res) => {
             let body = '';
             req.on('data', c => body += c);
             req.on('end', () => {
-                const out = [null]; dn(h[0], body || '[]', out);
-                res.end(out[0] ? koffi.decode(out[0], 'char', -1) : '{}');
-                if (out[0]) fs2(out[0]);
+                const out = [null];
+                try {
+                    const rc = dn(h[0], body || '[]', out);
+                    if (rc !== 0) throw new Error('wcdb_get_display_names: ' + rc);
+                    res.end(out[0] ? koffi.decode(out[0], 'char', -1) : '{}');
+                } catch (e) {
+                    res.statusCode = 500;
+                    res.end(JSON.stringify({error: e.message}));
+                } finally {
+                    if (out[0]) fs2(out[0]);
+                }
             });
             return;
         }
@@ -245,22 +367,14 @@ http.createServer((req, res) => {
         }
 
         res.end('[]');
-    } catch(e) { res.end(JSON.stringify({error: e.message})); }
-}).listen(port, () => process.stdout.write('READY\n'));
-
-// 清理临时扁平目录（仅当本进程创建过）
-function cleanupFlat() {
-    if (!FLAT_DIR) return;
-    try { fs.rmSync(FLAT_DIR, { recursive: true, force: true }); } catch(e) {}
-}
+    } catch(e) {
+        res.statusCode = 500;
+        res.end(JSON.stringify({error: e.message}));
+    }
+}).listen(port, '127.0.0.1', () => process.stdout.write('READY\n'));
 
 // 优雅退出: 父进程断开时自动退出
 process.on('uncaughtException', (err) => {
     if (err.code === 'EPIPE' || err.message.includes('EPIPE')) return;
     console.error('UNCAUGHT:', err.message);
 });
-process.on('exit', cleanupFlat);
-process.on('SIGTERM', () => { cleanupFlat(); process.exit(0); });
-process.on('SIGINT', () => { cleanupFlat(); process.exit(0); });
-process.stdout.on('error', () => process.exit(0));
-process.stderr.on('error', () => {});

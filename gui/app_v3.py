@@ -3,6 +3,9 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import os, sys, threading, time, datetime, json, ctypes, shutil, re
+from queue import Empty, Queue
+from collections import deque
+from pathlib import Path
 
 if getattr(sys, 'frozen', False):
     BASE = os.path.dirname(sys.executable)
@@ -32,27 +35,46 @@ for _key_path_candidate in [
         except: pass
 
 from wcdb_server import WCDBClient
+from batch_exporter import (
+    display_name, export_all, format_time, load_display_names, select_sessions, write_text_message,
+)
 # 顶层 import 确保 PyInstaller 打包这些依赖
 import fpdf, openpyxl, PIL
 
 # 日志系统
-from logger import init as log_init, info as log_info, error as log_error, except_hook
+from logger import (
+    init as log_init, info as log_info, error as log_error, except_hook, get_log_path, set_listener,
+)
 sys.excepthook = except_hook
 
-
-def clean_wxid(wxid):
-    """清理 wxid: wxid_xxx_xxxx → wxid_xxx"""
-    parts = wxid.split('_')
-    if len(parts) >= 3:
-        return '_'.join(parts[:2])
-    return wxid
+BG = '#eef3f9'
+SURFACE = '#ffffff'
+INK = '#172c48'
+MUTED = '#586c85'
+LINE = '#d2deeb'
+BLUE = '#155cc4'
+FONT = 'Microsoft YaHei UI'
 
 
 def find_xwechat_dirs():
     """扫描常见位置找 xwechat_files 目录"""
+    profile = os.environ.get('USERPROFILE', 'C:')
+    docs_dirs = [os.path.join(profile, 'Documents')]
+    if os.name == 'nt':
+        import winreg
+        try:
+            key_path = r'Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                personal, _ = winreg.QueryValueEx(key, 'Personal')
+            if isinstance(personal, str) and personal:
+                docs_dirs.insert(0, os.path.expandvars(personal))
+        except OSError:
+            pass
+
     candidates = [
-        os.path.join(os.environ.get('USERPROFILE', 'C:'), 'Documents', 'xwechat_files'),
-        os.path.join(os.environ.get('USERPROFILE', 'C:'), 'Documents', 'WeChat Files'),
+        os.path.join(docs_dir, name)
+        for docs_dir in docs_dirs
+        for name in ('xwechat_files', 'WeChat Files')
     ]
     # 扫描所有盘符根目录
     for letter in 'CDEFGH':
@@ -60,11 +82,16 @@ def find_xwechat_dirs():
             p = f'{letter}:\\{sub}'
             if os.path.isdir(p):
                 candidates.append(p)
-    for d in candidates:
-        if os.path.isdir(d):
-            for entry in os.listdir(d):
-                if entry.startswith('wxid_') and os.path.isdir(os.path.join(d, entry)):
-                    return d
+    for d in dict.fromkeys(candidates):
+        try:
+            with os.scandir(d) as entries:
+                for entry in entries:
+                    if entry.is_dir() and os.path.isfile(
+                        os.path.join(entry.path, 'db_storage', 'session', 'session.db')
+                    ):
+                        return d
+        except OSError:
+            continue
     return ''
 
 
@@ -72,15 +99,68 @@ class App:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("微信聊天记录本地导出工具 v1.2.1")
-        self.root.geometry("1100x750")
+        self.root.geometry("1080x790")
+        self.root.minsize(810, 690)
+        self.root.configure(background=BG)
         self._set_icon()
         self.key = _LOADED_KEY or None
         self.wcdb = None
         self.sessions = []
+        self.account_username = ''
+        self.display_names = {}
+        self.batch_cancel = None
+        self._connecting = False
+        self._log_events = deque(maxlen=400)
+        self._last_export = None
+        self.dir_var = tk.StringVar(self.root, find_xwechat_dirs())
+        self.out_dir_var = tk.StringVar(self.root, os.path.join(
+            os.environ.get('USERPROFILE', 'C:'), 'Desktop', 'wechat_export',
+        ))
+        self.key_input_var = tk.StringVar(self.root, _LOADED_KEY)
+        self.key_input_var.trace_add('write', self._sync_connection_button)
+        set_listener(self._log_events.append)
         log_init(OUT)
         log_info("启动", "工具启动")
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self._configure_style()
         self.setup_ui()
         self.show_home()
+
+    def _configure_style(self):
+        style = ttk.Style(self.root)
+        style.theme_use('clam')
+        style.configure('.', font=(FONT, 10), background=BG, foreground=INK)
+        style.configure('TFrame', background=BG)
+        style.configure('TLabel', background=BG, foreground=INK)
+        style.configure('Card.TFrame', background=SURFACE)
+        style.configure('Card.TLabel', background=SURFACE, foreground=INK)
+        style.configure('Title.TLabel', font=(FONT, 24, 'bold'), foreground=INK)
+        style.configure('Section.TLabel', font=(FONT, 12, 'bold'), background=SURFACE, foreground=INK)
+        style.configure('Meta.TLabel', foreground=MUTED)
+        style.configure('Hint.TLabel', background=SURFACE, foreground=MUTED, font=(FONT, 9))
+        style.configure('TButton', font=(FONT, 10, 'bold'), padding=(12, 7),
+                        background=SURFACE, foreground=INK, bordercolor=LINE,
+                        lightcolor=LINE, darkcolor=LINE, focuscolor=BLUE)
+        style.map('TButton', background=[('disabled', '#e8eef5'), ('pressed', '#dbe8f8'),
+                                         ('active', '#eaf2fe')],
+                  foreground=[('disabled', '#788aa0')])
+        style.configure('Accent.TButton', background=BLUE, foreground=SURFACE,
+                        bordercolor=BLUE, lightcolor=BLUE, darkcolor=BLUE, padding=(16, 8))
+        style.map('Accent.TButton', background=[('disabled', '#dce7f5'), ('pressed', '#124992'),
+                                                ('active', '#1e69d0')],
+                  foreground=[('disabled', '#56728f'), ('!disabled', SURFACE)],
+                  bordercolor=[('disabled', '#dce7f5')])
+        style.configure('TEntry', padding=(8, 6), fieldbackground=SURFACE,
+                        bordercolor=LINE, lightcolor=LINE, darkcolor=LINE)
+        style.configure('TCombobox', padding=(5, 5), fieldbackground=SURFACE)
+        style.configure('TSpinbox', padding=(5, 5), fieldbackground=SURFACE)
+        style.configure('Treeview', rowheight=33, background=SURFACE, fieldbackground=SURFACE,
+                        foreground=INK, bordercolor=LINE)
+        style.configure('Treeview.Heading', padding=(8, 7), font=(FONT, 10, 'bold'),
+                        background='#dfeaf8', foreground=INK, bordercolor=LINE)
+        style.map('Treeview', background=[('selected', '#d5e6ff')], foreground=[('selected', '#103968')])
+        style.configure('Horizontal.TProgressbar', background=BLUE, troughcolor='#dce7f5',
+                        bordercolor=LINE, lightcolor=BLUE, darkcolor=BLUE)
 
     def _set_icon(self):
         self._ico = ''
@@ -100,81 +180,184 @@ class App:
         fm.add_command(label="获取密钥", command=self.do_getkey)
         fm.add_command(label="连接数据库", command=self.do_connect)
         fm.add_separator()
-        fm.add_command(label="退出", command=self.root.quit)
+        fm.add_command(label="打开日志文件", command=self._open_log_file)
+        fm.add_command(label="退出", command=self._close)
         m.add_cascade(label="操作", menu=fm)
+        self.view = ttk.Frame(self.root)
+        self._build_log_panel()
+        self.view.pack(fill=tk.BOTH, expand=True, padx=26, pady=(18, 10))
 
     def clear(self):
-        for w in self.root.winfo_children():
-            if isinstance(w, tk.Menu): continue
+        for w in self.view.winfo_children():
             w.destroy()
 
+    def _close(self):
+        if self.batch_cancel is not None:
+            self.batch_cancel.set()
+            self.root.after(250, self._close)
+            return
+        if self.wcdb:
+            self.wcdb.stop()
+        set_listener(None)
+        self.root.destroy()
+
     def log(self, msg):
-        log_info("GUI", str(msg)[:200])
+        log_info("状态", str(msg)[:2000])
+
+    def _build_log_panel(self):
+        dock = ttk.Frame(self.root, style='Card.TFrame', padding=(14, 8, 14, 10))
+        dock.pack(side=tk.BOTTOM, fill=tk.X, padx=26, pady=(0, 16))
+        header = ttk.Frame(dock, style='Card.TFrame')
+        header.pack(fill=tk.X)
+        ttk.Label(header, text="运行日志", style='Section.TLabel').pack(side=tk.LEFT, padx=(0, 12))
+        self.status = ttk.Label(header, text="就绪", style='Hint.TLabel', width=48)
+        self.status.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.log_panel = ttk.Frame(dock, style='Card.TFrame')
+        self.log_panel.pack(fill=tk.X, pady=(7, 0))
+        self.log_text = tk.Text(
+            self.log_panel, height=6, wrap=tk.WORD, bg='#10243b', fg='#e1ebf7',
+            font=(FONT, 9), borderwidth=0, highlightthickness=0, padx=10, pady=6, state=tk.DISABLED,
+        )
+        self.log_text.tag_configure('ERROR', foreground='#ffb4a6')
+        self.log_text.tag_configure('FATAL', foreground='#ffb4a6')
+        scroll = ttk.Scrollbar(self.log_panel, orient=tk.VERTICAL, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.log_text.pack(fill=tk.X, expand=True)
+        ttk.Button(header, text="打开日志文件", command=self._open_log_file).pack(side=tk.RIGHT)
+        self.log_toggle = ttk.Button(header, text="收起", width=5, command=self._toggle_log_panel)
+        self.log_toggle.pack(side=tk.RIGHT, padx=6)
+        self._poll_logs()
+
+    def _toggle_log_panel(self):
+        if self.log_panel.winfo_manager():
+            self.log_panel.pack_forget()
+            self.log_toggle.config(text="展开")
+        else:
+            self.log_panel.pack(fill=tk.X, pady=(7, 0))
+            self.log_toggle.config(text="收起")
+
+    def _poll_logs(self):
+        entries = []
+        while self._log_events and len(entries) < 200:
+            entries.append(self._log_events.popleft())
+        if entries:
+            follow = self.log_text.yview()[1] >= 0.995
+            self.log_text.configure(state=tk.NORMAL)
+            for timestamp, level, tag, detail in entries:
+                self.log_text.insert(tk.END, f'{timestamp}  [{tag}] {detail}\n', (level,))
+                if level != 'INFO' or tag in ('状态', '启动', '导出', '批量导出'):
+                    summary = detail.splitlines()[0] if detail else tag
+                    self.status.config(text=summary[:64], foreground='#a42b1f' if level != 'INFO' else MUTED)
+            lines = int(self.log_text.index('end-1c').split('.')[0])
+            if lines > 320:
+                self.log_text.delete('1.0', f'{lines - 320 + 1}.0')
+            self.log_text.configure(state=tk.DISABLED)
+            if follow:
+                self.log_text.see(tk.END)
+        self.root.after(120, self._poll_logs)
+
+    def _open_path(self, path):
+        if not path or not os.path.exists(path):
+            messagebox.showwarning("无法打开", "文件或目录已移走，或尚未生成。", parent=self.root)
+            return
         try:
-            self.status.config(text=str(msg)[:80])
-            self.root.update()
-        except:
-            pass
+            os.startfile(os.path.normpath(os.fspath(path)))
+        except OSError as error:
+            log_error("打开文件", str(error))
+            messagebox.showerror("无法打开", str(error), parent=self.root)
+
+    def _open_log_file(self):
+        self._open_path(get_log_path())
+
+    def _center_window(self, window, owner):
+        window.update_idletasks()
+        min_width, min_height = window.minsize()
+        width = max(min_width, window.winfo_reqwidth(), window.winfo_width())
+        height = max(min_height, window.winfo_reqheight(), window.winfo_height())
+        x = max(0, owner.winfo_rootx() + (owner.winfo_width() - width) // 2)
+        y = max(0, owner.winfo_rooty() + (owner.winfo_height() - height) // 2)
+        window.geometry(f'{width}x{height}+{x}+{y}')
+        window.deiconify()
 
     def show_home(self):
         self.clear()
-        f = ttk.Frame(self.root, padding=40)
-        f.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(f, text="微信聊天记录本地导出工具", font=("", 20)).pack()
-        ttk.Label(f, text="v1.2.1", font=("", 10)).pack(pady=(0, 20))
+        header = ttk.Frame(self.view)
+        header.pack(fill=tk.X, pady=(0, 14))
+        ttk.Label(header, text="微信聊天记录导出", style='Title.TLabel').pack(side=tk.LEFT)
+        ttk.Label(header, text="v1.2.1", style='Meta.TLabel').pack(side=tk.RIGHT)
 
-        dir_f = ttk.LabelFrame(f, text="微信数据目录", padding=10)
-        dir_f.pack(fill=tk.X, pady=10)
-        pf = ttk.Frame(dir_f)
-        pf.pack(fill=tk.X)
-        detected = find_xwechat_dirs()
-        self.dir_var = tk.StringVar(value=detected)
-        ttk.Entry(pf, textvariable=self.dir_var, width=60).pack(side=tk.LEFT, padx=5)
-        ttk.Button(pf, text="浏览", command=lambda: self.dir_var.set(filedialog.askdirectory() or self.dir_var.get())).pack(side=tk.LEFT, padx=2)
-        if detected:
-            ttk.Label(pf, text="✅ 已自动检测", foreground='green').pack(side=tk.LEFT)
+        card = ttk.Frame(self.view, style='Card.TFrame', padding=(20, 15, 20, 16))
+        card.pack(fill=tk.X)
+        card.columnconfigure(1, weight=1)
+        ttk.Label(card, text="连接与输出", style='Section.TLabel').grid(
+            row=0, column=0, columnspan=4, sticky='w', pady=(0, 9),
+        )
+        for row, caption in ((1, "微信数据目录"), (2, "导出工作目录"), (4, "数据库密钥")):
+            ttk.Label(card, text=caption, style='Card.TLabel').grid(
+                row=row, column=0, sticky='w', padx=(0, 14), pady=5,
+            )
+        ttk.Entry(card, textvariable=self.dir_var).grid(row=1, column=1, sticky='ew', pady=5)
+        ttk.Button(card, text="选择目录", command=self._browse_data_dir).grid(
+            row=1, column=2, sticky='ew', padx=(8, 0),
+        )
+        ttk.Entry(card, textvariable=self.out_dir_var).grid(row=2, column=1, sticky='ew', pady=5)
+        ttk.Button(card, text="选择目录", command=self._browse_output_dir).grid(
+            row=2, column=2, sticky='ew', padx=(8, 0),
+        )
+        ttk.Button(card, text="应用", command=self._setup_out_dir).grid(
+            row=2, column=3, sticky='ew', padx=(8, 0),
+        )
+        self.out_dir_label = ttk.Label(card, text=f"当前输出：{OUT}", style='Hint.TLabel')
+        self.out_dir_label.grid(row=3, column=1, columnspan=3, sticky='w', pady=(0, 4))
+        self.key_input_entry = ttk.Entry(card, textvariable=self.key_input_var, show='*')
+        self.key_input_entry.grid(row=4, column=1, sticky='ew', pady=4)
+        self.key_toggle = ttk.Button(card, text="显示密钥", command=self._toggle_key_show)
+        self.key_toggle.grid(row=4, column=2, sticky='ew', padx=(8, 0))
+        self.key_label = ttk.Label(card, style='Hint.TLabel', text=(
+            "已加载数据库密钥" if self.key_input_var.get() else "粘贴已有的 64 位密钥，或使用下方的「获取密钥」。"
+        ))
+        self.key_label.grid(row=5, column=1, columnspan=3, sticky='w', pady=(2, 0))
 
-        out_f = ttk.LabelFrame(f, text="导出工作目录", padding=10)
-        out_f.pack(fill=tk.X, pady=10)
-        opf = ttk.Frame(out_f)
-        opf.pack(fill=tk.X)
-        default_out = os.path.join(os.environ.get('USERPROFILE', 'C:'), 'Desktop', 'wechat_export')
-        self.out_dir_var = tk.StringVar(value=default_out)
-        ttk.Entry(opf, textvariable=self.out_dir_var, width=60).pack(side=tk.LEFT, padx=5)
-        ttk.Button(opf, text="浏览", command=lambda: (self.out_dir_var.set(filedialog.askdirectory() or self.out_dir_var.get()), self._setup_out_dir())).pack(side=tk.LEFT, padx=2)
-        self.out_dir_label = ttk.Label(out_f, text="", foreground='green')
-        self.out_dir_label.pack(anchor=tk.W, padx=5)
+        actions = ttk.Frame(self.view)
+        actions.pack(fill=tk.X, pady=(16, 0))
+        self.b1 = ttk.Button(actions, text="获取密钥", command=self.do_getkey)
+        self.b1.pack(side=tk.LEFT)
+        self.b2 = ttk.Button(actions, text="连接数据库", command=self.do_connect, style='Accent.TButton')
+        self.b2.pack(side=tk.LEFT, padx=8)
+        self.b3 = ttk.Button(actions, text="浏览会话", command=self.show_sessions, style='Accent.TButton',
+                             state='normal' if self.sessions and not self._connecting else 'disabled')
+        self.b3.pack(side=tk.LEFT)
+        recent = 'normal' if self._last_export else 'disabled'
+        self.open_recent = ttk.Button(actions, text="打开最近导出", state=recent,
+                                      command=lambda: self._open_path(self._last_export))
+        self.open_recent.pack(side=tk.RIGHT)
+        ttk.Button(actions, text="打开导出目录", command=lambda: self._open_path(OUT)).pack(side=tk.RIGHT, padx=8)
+        self._sync_connection_button()
 
-        key_f = ttk.LabelFrame(f, text="数据库密钥", padding=10)
-        key_f.pack(fill=tk.X, pady=10)
-        kpf = ttk.Frame(key_f); kpf.pack(fill=tk.X)
-        ttk.Label(kpf, text="密钥:").pack(side=tk.LEFT)
-        self.key_input_var = tk.StringVar(value='')
-        self.key_input_var.trace('w', lambda *_: (self.b2.config(state='normal') if re.match(r'^[0-9a-fA-F]{64}$', self.key_input_var.get().strip()) else self.b2.config(state='disabled')))
-        self.key_input_entry = ttk.Entry(kpf, textvariable=self.key_input_var, width=56, show='*')
-        self.key_input_entry.pack(side=tk.LEFT, padx=5)
-        ttk.Button(kpf, text="显示", command=self._toggle_key_show).pack(side=tk.LEFT, padx=2)
-        ttk.Label(key_f, text="点击「获取密钥」自动捕获，或直接粘贴已有64位密钥", font=("", 8), foreground='gray').pack(anchor=tk.W)
+    def _browse_data_dir(self):
+        directory = filedialog.askdirectory(parent=self.root, initialdir=self.dir_var.get() or None)
+        if directory:
+            self.dir_var.set(directory)
 
-        bf = ttk.Frame(f)
-        bf.pack(pady=10)
-        self.b1 = ttk.Button(bf, text="🔑 获取密钥", command=self.do_getkey, width=20)
-        self.b1.pack(pady=3)
-        self.b2 = ttk.Button(bf, text="🗄️ 连接数据库", command=self.do_connect, width=20, state='disabled')
-        self.b2.pack(pady=3)
-        self.b3 = ttk.Button(bf, text="📤 浏览会话", command=self.show_sessions, width=20, state='disabled')
-        self.b3.pack(pady=3)
+    def _browse_output_dir(self):
+        directory = filedialog.askdirectory(parent=self.root, initialdir=self.out_dir_var.get() or None)
+        if directory:
+            self.out_dir_var.set(directory)
+            self._setup_out_dir()
 
-        self.status = ttk.Label(f, text="就绪", foreground='gray')
-        self.status.pack(pady=10)
-        self.key_label = ttk.Label(f, text="", foreground='green')
-        self.key_label.pack()
-
-        # 自动填充已有密钥
-        if _LOADED_KEY and len(_LOADED_KEY) == 64:
-            self.key_input_var.set(_LOADED_KEY)
-            self.key_label.config(text=f"✅ 已加载保存的密钥")
-            self.b2.config(state='normal')
+    def _sync_connection_button(self, *_):
+        if not hasattr(self, 'b2') or not self.b2.winfo_exists():
+            return
+        valid_key = bool(re.fullmatch(r'[0-9a-fA-F]{64}', self.key_input_var.get().strip()))
+        if self.key_label.winfo_exists():
+            self.key_label.config(text=(
+                "已填写数据库密钥" if valid_key else "粘贴已有的 64 位密钥，或使用下方的「获取密钥」。"
+            ))
+        self.b2.config(
+            state='normal' if valid_key and not self._connecting else 'disabled',
+            text="连接中…" if self._connecting else "连接数据库",
+        )
 
     def _setup_out_dir(self):
         base = self.out_dir_var.get().strip()
@@ -202,10 +385,9 @@ class App:
             messagebox.showerror("错误", f"无法创建目录:\n{wechat_dir}\n{e}")
 
     def _toggle_key_show(self):
-        if self.key_input_entry.cget('show') == '*':
-            self.key_input_entry.config(show='')
-        else:
-            self.key_input_entry.config(show='*')
+        showing = self.key_input_entry.cget('show') == '*'
+        self.key_input_entry.config(show='' if showing else '*')
+        self.key_toggle.config(text="隐藏密钥" if showing else "显示密钥")
 
     def _find_node(self):
         node = os.path.join(ROOT, 'runtime', 'node.exe')
@@ -261,7 +443,7 @@ class App:
                 if len(k) == 64:
                     self.key = k
                     self.key_input_var.set(k)
-                    self.key_label.config(text=f"✅ Key: {k[:16]}...")
+                    self.key_label.config(text="已获取数据库密钥")
                     self.b2.config(state='normal')
                     self.log("✅ 成功!")
                     return
@@ -274,6 +456,11 @@ class App:
         self.log("[-] 获取失败")
 
     def do_connect(self):
+        if self._connecting:
+            return
+        if self.batch_cancel is not None:
+            messagebox.showinfo("批量导出", "请等待当前批量导出结束")
+            return
         # 优先从输入框取密钥
         manual_key = self.key_input_var.get().strip()
         if manual_key and len(manual_key) == 64:
@@ -284,93 +471,144 @@ class App:
             with open(KEY_FILE) as f: self.key = f.read().strip()
         if not self.key or len(self.key) != 64:
             messagebox.showerror("错误", "密钥无效，请先获取密钥或手动粘贴64位密钥"); return
-        threading.Thread(target=self._connect, daemon=True).start()
+        self._connecting = True
+        self._sync_connection_button()
+        if self.b3.winfo_exists():
+            self.b3.config(state='disabled')
+        client = WCDBClient()
+        previous = self.wcdb
+        self.wcdb = client
+        threading.Thread(
+            target=self._connect, args=(client, previous, self.key, KEY_FILE, self.dir_var.get().strip()),
+            daemon=True,
+        ).start()
 
-    def _connect(self):
-        self.log("[*] 启动 WCDB 服务...")
+    def _connect(self, client, previous, key, key_file, data_dir):
+        self.log("正在启动数据库服务…")
         try:
-            with open(KEY_FILE, 'w') as f: f.write(self.key)
-            data_dir = self.dir_var.get().strip() or ''
-            self.wcdb = WCDBClient()
-            self.wcdb.start(self.key, data_dir)
-            self.sessions = self.wcdb.get_sessions()
-            self.b3.config(state='normal')
-            self.log(f"✅ {len(self.sessions)} 个会话")
-            messagebox.showinfo("成功", f"已连接, {len(self.sessions)} 个会话")
-        except Exception as e:
-            self.log(f"❌ {e}")
+            with open(key_file, 'w') as f:
+                f.write(key)
+            client.start(key, data_dir, progress_callback=self.log)
+            sessions = client.get_sessions()
+            username = ''
+            try:
+                username = client.get_account_username()
+            except (OSError, RuntimeError, ValueError) as error:
+                log_error('账号识别', str(error))
+            if previous:
+                previous.stop()
+            self.root.after(0, self._connection_finished, sessions, username)
+        except Exception as error:
+            client.stop()
+            self.root.after(0, self._connection_finished, None, '', previous, str(error))
+
+    def _connection_finished(self, sessions, username, previous=None, error=''):
+        self._connecting = False
+        if sessions is None:
+            self.wcdb = previous
+            log_error("连接", error)
+        else:
+            self.sessions = sessions
+            self.account_username = username
+            self.display_names = {}
+            self.log(f"已连接 · {len(sessions)} 个会话")
+        self._sync_connection_button()
+        if self.b3.winfo_exists():
+            self.b3.config(state='normal' if self.sessions else 'disabled')
 
     def show_sessions(self):
         if not self.sessions: return
         self.clear()
 
-        # 搜索栏
-        search_frame = ttk.Frame(self.root)
-        search_frame.pack(fill=tk.X, padx=10, pady=(10, 0))
-        ttk.Label(search_frame, text="🔍", font=("", 12)).pack(side=tk.LEFT, padx=(0, 5))
+        top = ttk.Frame(self.view)
+        top.pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(top, text="浏览会话", style='Title.TLabel').pack(side=tk.LEFT)
+        ttk.Button(top, text="返回首页", command=self.show_home).pack(side=tk.RIGHT)
+        ttk.Button(top, text="批量导出", command=self.show_batch_export,
+                   style='Accent.TButton').pack(side=tk.RIGHT, padx=8)
+
+        search_frame = ttk.Frame(self.view, style='Card.TFrame', padding=(12, 8))
+        search_frame.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(search_frame, text="搜索会话", style='Card.TLabel').pack(side=tk.LEFT, padx=(0, 10))
         search_var = tk.StringVar()
         search_entry = ttk.Entry(search_frame, textvariable=search_var, width=50)
         search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         search_entry.focus()
+        pager = ttk.Frame(self.view)
+        pager.pack(side=tk.BOTTOM, fill=tk.X, pady=(9, 0))
+        page_state = ttk.Label(pager, style='Meta.TLabel')
+        page_size = 100
+        page = 0
+        prev_btn = ttk.Button(pager, text="上一页", command=lambda: move_page(-1))
+        next_btn = ttk.Button(pager, text="下一页", command=lambda: move_page(1))
+        prev_btn.pack(side=tk.LEFT)
+        page_state.pack(side=tk.LEFT, padx=10)
+        next_btn.pack(side=tk.LEFT)
 
-        # 顶栏
-        top = ttk.Frame(self.root)
-        top.pack(fill=tk.X, padx=10, pady=5)
-        ttk.Label(top, text=f"会话 ({len(self.sessions)} 个)", font=("", 14)).pack(side=tk.LEFT)
-        ttk.Button(top, text="返回", command=self.show_home).pack(side=tk.RIGHT)
-
-        cols = ('name', 'summary', 'time', 'wxid')
-        tree = ttk.Treeview(self.root, columns=cols, show='headings', height=25)
-        tree.heading('name', text='会话'); tree.heading('summary', text='最后消息')
-        tree.heading('time', text='时间'); tree.heading('wxid', text='')
-        tree.column('name', width=200); tree.column('summary', width=250)
-        tree.column('time', width=130); tree.column('wxid', width=0, stretch=False)
-        sb = ttk.Scrollbar(self.root, orient=tk.VERTICAL, command=tree.yview)
+        table = ttk.Frame(self.view)
+        table.pack(fill=tk.BOTH, expand=True)
+        tree = ttk.Treeview(table, columns=('name', 'summary', 'time'), show='headings', height=7)
+        tree.heading('name', text='会话', anchor=tk.W)
+        tree.heading('summary', text='最后消息', anchor=tk.W)
+        tree.heading('time', text='时间', anchor=tk.W)
+        tree.column('name', width=220)
+        tree.column('summary', width=380)
+        tree.column('time', width=135, stretch=False)
+        tree.tag_configure('alternate', background='#f2f7fc')
+        sb = ttk.Scrollbar(table, orient=tk.VERTICAL, command=tree.yview)
         tree.configure(yscrollcommand=sb.set)
-        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=10)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
+        tree.pack(fill=tk.BOTH, expand=True)
 
-        # 预加载昵称
-        all_users = [s.get('username', '') for s in self.sessions if s.get('username', '')
-                     and not s.get('username', '').startswith('brand')]
-        nick_map = {}
-        if all_users and self.wcdb:
-            try: nick_map = self.wcdb.get_display_names(all_users[:500])
-            except: pass
+        sessions = self.sessions
+        client = self.wcdb
+        names = self.display_names
 
-        # 准备所有行数据 (用于搜索过滤)
-        all_rows = []
-        for s in self.sessions:
-            name = s.get('username', '?')
-            display = nick_map.get(name, name)
-            summary = s.get('summary', '')
-            last_ts = s.get('last_timestamp', s.get('sort_timestamp', ''))
-            if isinstance(last_ts, str) and last_ts.isdigit():
-                try: last_ts = datetime.datetime.fromtimestamp(int(last_ts)).strftime('%m-%d %H:%M')
-                except: pass
-            all_rows.append((str(display)[:35], summary[:25], str(last_ts)[:16], name))
-
-        def populate(keyword=''):
+        def populate():
+            nonlocal page
             tree.delete(*tree.get_children())
-            kw = keyword.lower().strip()
-            for vals in all_rows:
-                if kw:
-                    # 匹配显示名、wxid、摘要
-                    if kw not in vals[0].lower() and kw not in vals[3].lower() and kw not in vals[1].lower():
-                        continue
-                tree.insert('', tk.END, values=vals)
+            kw = search_var.get().strip().casefold()
+            matches = []
+            for session in sessions:
+                identifier = session.get('username') or ''
+                if not identifier:
+                    continue
+                name = display_name(identifier, names, session)
+                summary = str(session.get('summary') or '')
+                if not kw or any(kw in field.casefold() for field in (name, identifier, summary)):
+                    matches.append((session, name, summary))
+            pages = max(1, (len(matches) + page_size - 1) // page_size)
+            page = min(max(page, 0), pages - 1)
+            first = page * page_size
+            for index, (session, name, summary) in enumerate(matches[first:first + page_size]):
+                raw_time = session.get('last_timestamp') or session.get('sort_timestamp')
+                tree.insert('', tk.END, iid=session['username'], values=(
+                    name, summary[:80], format_time(raw_time, '%m-%d %H:%M'),
+                ), tags=('alternate',) if index % 2 else ())
+            page_state.config(text=f"第 {page + 1} / {pages} 页 · {len(matches)} 个会话")
+            prev_btn.config(state='normal' if page else 'disabled')
+            next_btn.config(state='normal' if page + 1 < pages else 'disabled')
+
+        def move_page(delta):
+            nonlocal page
+            page += delta
+            populate()
 
         populate()
 
         def on_search(*args):
-            populate(search_var.get())
+            nonlocal page
+            page = 0
+            populate()
 
-        search_var.trace('w', on_search)
-        search_entry.bind('<KeyRelease>', lambda e: on_search())
+        search_var.trace_add('write', on_search)
 
-        btn_frame = ttk.Frame(self.root)
-        btn_frame.pack(fill=tk.X, padx=10, pady=5)
-        ttk.Button(btn_frame, text="📄 查看消息", command=lambda: self.show_chat_from_tree(tree)).pack(side=tk.LEFT, padx=2)
+        view_messages = ttk.Button(pager, text="查看消息", style='Accent.TButton', state='disabled',
+                                   command=lambda: self.show_chat_from_tree(tree))
+        view_messages.pack(side=tk.RIGHT)
+        tree.bind('<<TreeviewSelect>>', lambda event: view_messages.config(
+            state='normal' if tree.selection() else 'disabled',
+        ))
 
         def ondouble(e):
             try: self.show_chat_from_tree(tree)
@@ -378,118 +616,349 @@ class App:
         tree.bind('<Double-1>', ondouble)
         tree.bind('<Return>', lambda e: ondouble(e))
 
+        def fetch_names():
+            updates = dict(names)
+            try:
+                load_display_names(client, (s.get('username') for s in sessions), updates,
+                                   lambda error: log_error('显示名称', error))
+            finally:
+                self.root.after(0, lambda: apply_names(updates))
+
+        def apply_names(updates):
+            if self.wcdb is client:
+                names.update(updates)
+                if tree.winfo_exists():
+                    populate()
+
+        threading.Thread(target=fetch_names, daemon=True).start()
+
+    def show_batch_export(self):
+        if self.batch_cancel is not None:
+            messagebox.showinfo("批量导出", "已有一个批量导出在运行")
+            return
+        if not self.wcdb or not os.path.isdir(OUT):
+            messagebox.showerror("批量导出", "请先连接数据库并设置导出工作目录")
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("批量导出会话")
+        dialog.configure(background=BG)
+        dialog.transient(self.root)
+        dialog.withdraw()
+        frame = ttk.Frame(dialog, padding=(22, 16))
+        frame.pack(fill=tk.BOTH, expand=True)
+        private = tk.BooleanVar(dialog, True)
+        groups = tk.BooleanVar(dialog, True)
+        days = tk.IntVar(dialog, 90)
+        own_only = tk.BooleanVar(dialog, False)
+        own_id = tk.StringVar(dialog, self.account_username)
+        fmt = tk.StringVar(dialog, 'TXT')
+        ttk.Label(frame, text="会话类型").grid(row=0, column=0, sticky='w', pady=4)
+        ttk.Checkbutton(frame, text="私聊", variable=private).grid(row=0, column=1, sticky='w')
+        ttk.Checkbutton(frame, text="群聊", variable=groups).grid(row=0, column=2, sticky='w')
+        ttk.Label(frame, text="消息时间").grid(row=1, column=0, sticky='w', pady=4)
+        for column, count in enumerate((90, 180), 1):
+            ttk.Radiobutton(frame, text=f"最近 {count} 天", value=count, variable=days).grid(
+                row=1, column=column, sticky='w',
+            )
+        own_entry = ttk.Entry(frame, textvariable=own_id, width=26, state='disabled')
+        ttk.Checkbutton(
+            frame, text="仅本人发送", variable=own_only,
+            command=lambda: own_entry.config(state='normal' if own_only.get() else 'disabled'),
+        ).grid(row=2, column=0, sticky='w', pady=4)
+        ttk.Label(frame, text="本人微信 ID").grid(row=3, column=0, sticky='w', pady=4)
+        own_entry.grid(row=3, column=1, columnspan=2, sticky='ew')
+        ttk.Label(frame, text="导出格式").grid(row=4, column=0, sticky='w', pady=4)
+        ttk.Combobox(frame, textvariable=fmt, state='readonly', values=('TXT', 'JSON'), width=8).grid(
+            row=4, column=1, sticky='w',
+        )
+
+        def start():
+            selected = select_sessions(self.sessions, private.get(), groups.get())
+            if not selected:
+                messagebox.showwarning("批量导出", "请勾选至少一种有会话的类型", parent=dialog)
+                return
+            if own_only.get() and not own_id.get().strip():
+                messagebox.showwarning("批量导出", "请填写本人微信 ID", parent=dialog)
+                own_entry.focus_set()
+                return
+            options = days.get(), fmt.get().lower(), own_only.get(), own_id.get()
+            frame.destroy()
+            dialog.grab_release()
+            self.run_batch_export(dialog, selected, options)
+
+        ttk.Button(frame, text="开始导出", style='Accent.TButton', command=start).grid(
+            row=5, column=2, sticky='e', pady=(14, 0),
+        )
+        self._center_window(dialog, self.root)
+        dialog.grab_set()
+
+    def run_batch_export(self, dialog, selected, options):
+        days, fmt, own_only, own_id = options
+        client, output_dir, names = self.wcdb, OUT, dict(self.display_names)
+        cancel = threading.Event()
+        self.batch_cancel = cancel
+        events = Queue()
+        scope = '仅本人发送' if own_only else '全部消息'
+        log_info('批量导出', f'{len(selected)} 个会话，最近 {days} 天，{scope}，{fmt.upper()}')
+        status = ttk.Label(dialog, text="正在准备导出…", width=55, wraplength=410)
+        status.pack(padx=16, pady=(16, 8))
+        bar = ttk.Progressbar(dialog, maximum=len(selected), length=400)
+        bar.pack(padx=16, pady=8)
+
+        def request_cancel():
+            cancel.set()
+            log_info('批量导出', '已请求取消，等待当前数据库请求完成')
+            status.config(text="正在取消，等待当前请求结束…")
+            cancel_button.config(state='disabled')
+
+        cancel_button = ttk.Button(dialog, text="取消", command=request_cancel)
+        cancel_button.pack(pady=(8, 16))
+        dialog.protocol("WM_DELETE_WINDOW", request_cancel)
+
+        def worker():
+            try:
+                result = export_all(
+                    client, selected, output_dir, days, fmt, names,
+                    lambda *values: events.put(('progress', values)),
+                    cancel.is_set, lambda error: log_error('批量导出', error),
+                    own_only=own_only, own_id=own_id,
+                )
+                events.put(('done', result))
+            except Exception as error:
+                log_error('批量导出', str(error))
+                events.put(('error', str(error)))
+
+        def poll():
+            while True:
+                try:
+                    kind, payload = events.get_nowait()
+                except Empty:
+                    dialog.after(100, poll)
+                    return
+                if kind == 'progress':
+                    position, total, title, scanned = payload
+                    bar.config(value=position - 1)
+                    if not cancel.is_set():
+                        status.config(text=f'正在导出 {position} / {total} · {title}\n已检查 {scanned} 条消息')
+                    continue
+                self.batch_cancel = None
+                self.display_names.update(names)
+                dialog.destroy()
+                if kind == 'error':
+                    messagebox.showerror("批量导出失败", payload, parent=self.root)
+                else:
+                    folder, exported, empty, errors, messages = payload
+                    heading = '已取消' if cancel.is_set() else '导出完成'
+                    summary = f'已导出 {exported} 个会话、{messages} 条消息'
+                    log_info('批量导出', f'{heading} · {summary} · {folder}')
+                    try:
+                        files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix == f'.{fmt}')
+                    except OSError as error:
+                        files = []
+                        log_error('批量导出', f'无法列出结果文件：{error}')
+                    self._show_export_result(
+                        heading, f'{summary}\n无匹配消息 {empty} 个，失败 {errors} 个', folder, files,
+                    )
+                return
+
+        threading.Thread(target=worker, daemon=True).start()
+        dialog.after(100, poll)
+
+    def _show_export_result(self, title, summary, folder, files, parent=None):
+        files = tuple(Path(path) for path in files)
+        if files:
+            self._last_export = files[0] if len(files) == 1 else folder
+            if self.open_recent.winfo_exists():
+                self.open_recent.config(state='normal')
+        owner = parent if parent is not None and parent.winfo_exists() else self.root
+        result = tk.Toplevel(owner)
+        result.title(title)
+        result.configure(background=BG)
+        result.transient(owner)
+        result.withdraw()
+        result.minsize(510, 185)
+        body = ttk.Frame(result, padding=(20, 15))
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text=title, style='Title.TLabel').pack(anchor=tk.W)
+        ttk.Label(body, text=summary, style='Meta.TLabel').pack(anchor=tk.W, pady=(4, 10))
+        location = ttk.Entry(body)
+        location.insert(0, str(folder))
+        location.config(state='readonly')
+        location.pack(fill=tk.X, pady=(0, 8))
+
+        if files:
+            file_list = ttk.Frame(body)
+            file_list.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+            tree = ttk.Treeview(file_list, columns=('filename',), show='headings',
+                                height=min(len(files), 7), selectmode='browse')
+            tree.heading('filename', text="导出文件", anchor=tk.W)
+            tree.column('filename', width=480)
+            scroll = ttk.Scrollbar(file_list, orient=tk.VERTICAL, command=tree.yview)
+            tree.configure(yscrollcommand=scroll.set)
+            for index, path in enumerate(files):
+                tree.insert('', tk.END, iid=str(index), values=(path.name,))
+            tree.selection_set('0')
+            scroll.pack(side=tk.RIGHT, fill=tk.Y)
+            tree.pack(fill=tk.BOTH, expand=True)
+
+            def open_selected(event=None):
+                selection = tree.selection()
+                if selection:
+                    self._open_path(files[int(selection[0])])
+
+            tree.bind('<Double-1>', open_selected)
+            tree.bind('<Return>', open_selected)
+
+        actions = ttk.Frame(body)
+        actions.pack(fill=tk.X)
+        ttk.Button(actions, text="完成", command=result.destroy).pack(side=tk.RIGHT)
+        if files:
+            ttk.Button(actions, text="打开文件", style='Accent.TButton', command=open_selected).pack(
+                side=tk.LEFT, padx=(0, 8),
+            )
+        ttk.Button(actions, text="打开所在文件夹", command=lambda: self._open_path(folder)).pack(
+            side=tk.LEFT,
+        )
+        self._center_window(result, owner)
+        result.lift()
+
     def show_chat_from_tree(self, tree):
         sel = tree.selection()
         if sel:
-            v = tree.item(sel[0])['values']
-            wxid = str(v[3]) if len(v) >= 4 else str(v[0])
-            self.show_chat(wxid)
+            self.show_chat(sel[0])
 
     def show_chat(self, wxid):
-        if not self.wcdb: return
+        client = self.wcdb
+        if not client: return
         try:
-            total = self.wcdb.get_count(wxid)
-        except: total = 0
+            total = client.get_count(wxid)
+        except (OSError, RuntimeError, ValueError):
+            total = None
 
         win = tk.Toplevel(self.root)
-        win.title(f"{wxid} ({total})"); win.geometry("900x650")
+        session = next((s for s in self.sessions if s.get('username') == wxid), {})
+        win.title(display_name(wxid, self.display_names, session))
+        win.geometry("900x650")
+        win.configure(background=BG)
         if self._ico: win.iconbitmap(self._ico)
 
-        # 从数据目录检测自己的 wxid
-        MY = ''
-        data_dir = self.dir_var.get() if hasattr(self, 'dir_var') else ''
-        if data_dir and os.path.isdir(data_dir):
-            for d in os.listdir(data_dir):
-                if d.startswith('wxid_') and os.path.isdir(os.path.join(data_dir, d)):
-                    MY = clean_wxid(d)
-                    break
+        own = self.account_username.casefold()
+        data_dir = self.dir_var.get().strip()
+        page, page_size, page_length = 0, 200, 0
+        offsets = [0]
 
-        top = ttk.Frame(win); top.pack(fill=tk.X, padx=5, pady=2)
-        spin_max = max(total, 200)
-        spin = ttk.Spinbox(top, from_=50, to=spin_max, increment=50, width=8)
-        spin.set(min(200, total)); spin.pack(side=tk.LEFT)
-        label_info = ttk.Label(top, text=f"共 {total} 条")
+        top = ttk.Frame(win); top.pack(fill=tk.X, padx=14, pady=(12, 8))
+        ttk.Label(top, text="每页").pack(side=tk.LEFT)
+        spin = ttk.Spinbox(top, from_=50, to=1000, increment=50, width=5)
+        spin.set(page_size); spin.pack(side=tk.LEFT)
+        label_info = ttk.Label(top, style='Meta.TLabel')
         label_info.pack(side=tk.RIGHT)
 
-        txt = tk.Text(win, wrap=tk.WORD, font=("微软雅黑", 10))
+        txt = tk.Text(win, wrap=tk.WORD, font=(FONT, 10), background=SURFACE, foreground=INK,
+                      relief=tk.FLAT, padx=14, pady=10, borderwidth=0, highlightthickness=0)
         scr = ttk.Scrollbar(win, command=txt.yview)
         txt.configure(yscrollcommand=scr.set)
-        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(5,0), pady=5)
-        scr.pack(side=tk.RIGHT, fill=tk.Y, pady=5)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(14, 0), pady=(0, 14))
+        scr.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 14), pady=(0, 14))
         txt.config(state=tk.DISABLED)
 
-        def do_load():
-            try: limit = int(spin.get())
-            except: limit = 200
+        def do_load(new_page=0, new_size=None):
+            nonlocal page, page_size, page_length
+            if new_size is None:
+                try:
+                    new_size = max(1, min(1000, int(spin.get())))
+                except ValueError:
+                    new_size = 200
+            new_offset = offsets[new_page] if new_page < len(offsets) else offsets[page] + page_length
             try:
-                rows = self.wcdb.get_messages(wxid, limit, 0)
+                rows = client.get_messages(wxid, new_size, new_offset)
             except Exception as e:
                 label_info.config(text=f"错误: {e}")
                 return
-            senders = list(set(m.get('sender_username','') for m in rows if m.get('sender_username','')))
-            if wxid not in senders: senders.append(wxid)
-            nm = {}
-            if senders:
-                try: nm = self.wcdb.get_display_names(senders)
-                except: pass
+            if not rows and new_offset:
+                next_page.config(state='disabled')
+                label_info.config(text="没有更多消息")
+                return
+            if new_page == 0 and page_size != new_size:
+                offsets[:] = [0]
+            if new_page == len(offsets):
+                offsets.append(new_offset)
+            page, page_size, page_length = new_page, new_size, len(rows)
+            spin.set(page_size)
+            senders = [wxid, *(m.get('sender_username') for m in rows)]
+            nm = self.display_names
+            load_display_names(client, senders, nm, lambda error: log_error('显示名称', error))
             rows.sort(key=lambda m: int(m.get('create_time','0') or '0'))
             txt.config(state=tk.NORMAL)
             txt.delete(1.0, tk.END)
-            count = 0
             type_icons = {3:'[图片]',34:'[语音]',43:'[视频]',47:'[表情]',42:'[名片]',48:'[位置]',49:'[链接/卡片]',50:'[通话]',10000:'[系统通知]'}
             for m in rows:
                 lt = int(m.get('local_type',0))
                 c = m.get('message_content','') or ''
-                ts = m.get('create_time','')
-                sr = m.get('sender_username','')
-                if ts.isdigit():
-                    ts = datetime.datetime.fromtimestamp(int(ts)).strftime('%m-%d %H:%M')
-                name = nm.get(sr, sr)
-                if sr == MY: name = '我'
+                ts = format_time(m.get('create_time'), '%m-%d %H:%M')
+                sr = m.get('sender_username') or ''
+                name = '我' if sr and sr.casefold() == own else display_name(sr, nm)
                 if lt in (1, 244813135921):
                     txt.insert(tk.END, f"{name}  {ts}\n  {str(c)[:200]}\n\n")
-                    count += 1
                 else:
                     icon = type_icons.get(lt, f'[类型{lt}]')
                     txt.insert(tk.END, f"{name}  {ts}\n  {icon}\n\n")
             txt.see(tk.END)
             txt.config(state=tk.DISABLED)
-            title = nm.get(wxid, wxid)
-            win.title(f"{title} ({len(rows)}/{total})")
-            label_info.config(text=f"{len(rows)} 条消息")
+            win.title(display_name(wxid, nm, session))
+            count_label = f" / 共 {total} 条" if total is not None else ""
+            label_info.config(text=f"第 {page + 1} 页 · {len(rows)} 条{count_label}")
+            prev_page.config(state='normal' if page else 'disabled')
+            has_more = total is None or new_offset + len(rows) < total
+            next_page.config(state='normal' if has_more and rows else 'disabled')
 
-        ttk.Button(top, text="加载", command=do_load).pack(side=tk.LEFT, padx=2)
+        ttk.Button(top, text="应用", command=do_load).pack(side=tk.LEFT, padx=2)
+        prev_page = ttk.Button(top, text="上一页", command=lambda: do_load(page - 1, page_size))
+        next_page = ttk.Button(top, text="下一页", command=lambda: do_load(page + 1, page_size))
+        prev_page.pack(side=tk.LEFT, padx=2)
+        next_page.pack(side=tk.LEFT)
 
         def do_export(fmt):
-            if not os.path.isdir(OUT):
+            output_dir = OUT
+            if not os.path.isdir(output_dir):
                 messagebox.showerror("错误", "请先在首页设置导出工作目录（选择文件夹 → 确认并创建）"); return
-            try: limit = int(spin.get())
-            except: limit = 200
+            limit, export_offset = page_size, offsets[page]
 
             # 新建进度窗口
             prog = tk.Toplevel(win)
             prog.title("导出中..."); prog.geometry("400x150")
+            prog.configure(background=BG)
             if self._ico: prog.iconbitmap(self._ico)
-            ttk.Label(prog, text="正在导出...", font=("", 12)).pack(pady=(20, 10))
+            ttk.Label(prog, text="正在导出本页", font=(FONT, 12, 'bold')).pack(pady=(20, 10))
             bar = ttk.Progressbar(prog, mode='indeterminate', length=300)
             bar.pack(pady=5); bar.start()
-            status_lbl = ttk.Label(prog, text="初始化...")
-            status_lbl.pack(pady=5)
-            prog.update()
+            ttk.Label(prog, text=f"{fmt.upper()} · 第 {page + 1} 页", style='Meta.TLabel').pack(pady=5)
+            export_button.config(state='disabled')
 
-            def gui_done(msg):
-                """在主线程执行 GUI 操作"""
-                self.root.after(0, lambda: prog.destroy())
-                self.root.after(100, lambda: messagebox.showinfo("完成", msg))
+            def finish(message, path=None, error=False):
+                if prog.winfo_exists():
+                    prog.destroy()
+                if export_button.winfo_exists():
+                    export_button.config(state='normal')
+                owner = win if win.winfo_exists() else self.root
+                if path:
+                    self._show_export_result("导出完成", message, Path(path).parent, (path,), parent=owner)
+                elif error:
+                    messagebox.showerror("导出失败", message, parent=owner)
+                else:
+                    messagebox.showinfo("导出结果", message, parent=owner)
+
+            def gui_done(msg, path=None):
+                self.root.after(0, finish, msg, path)
 
             def gui_error(msg):
-                self.root.after(0, lambda: prog.destroy())
-                self.root.after(100, lambda: messagebox.showerror("错误", msg))
+                self.root.after(0, finish, msg, None, True)
 
             def export_task():
                 try:
                     log_info("导出", f"格式={fmt}, 限制={limit}")
-                    rows = self.wcdb.get_messages(wxid, limit, 0)
+                    rows = client.get_messages(wxid, limit, export_offset)
                     log_info("导出", f"获取消息 {len(rows)} 条")
                 except Exception as e:
                     log_error("导出", f"获取消息失败: {e}")
@@ -500,27 +969,23 @@ class App:
                 if any(int(m.get('local_type',0)) in (3, 47) for m in rows):
                     try:
                         from media_resolver import MediaResolver
-                        data_dir = self.dir_var.get().strip() if hasattr(self, 'dir_var') else ''
-                        resolver = MediaResolver(self.wcdb, OUT, 0, '', data_dir,
+                        resolver = MediaResolver(client, output_dir, 0, '', data_dir,
                                                  log_func=lambda m: log_info("图片", m))
                         rows = resolver.resolve_images(rows, wxid, try_native=True)
                     except Exception as e:
                         log_error("导出", f"图片解析失败: {e}")
 
-                senders = list(set(m.get('sender_username','') for m in rows if m.get('sender_username','')))
-                if wxid not in senders: senders.append(wxid)
-                nm = {}
-                if senders:
-                    try: nm = self.wcdb.get_display_names(senders)
-                    except: pass
+                senders = [wxid, *(m.get('sender_username') for m in rows)]
+                nm = dict(self.display_names)
+                load_display_names(client, senders, nm, lambda error: log_error('显示名称', error))
 
                 # 预处理
                 export_rows = []
                 for m in rows:
                     m = dict(m)
-                    sr = m.get('sender_username', '')
-                    im = 1 if sr and MY and clean_wxid(sr) == MY else 0
-                    display = '我' if im else nm.get(sr, sr)
+                    sr = m.get('sender_username') or ''
+                    im = int(bool(sr and sr.casefold() == own))
+                    display = '我' if im else display_name(sr, nm)
                     m['is_mine'] = im; m['sender_display'] = display
                     raw_ts = m.get('create_time', '')
                     if raw_ts and str(raw_ts).isdigit():
@@ -533,37 +998,28 @@ class App:
                 # 导出文件
                 ext_map = {'html': 'html', 'pdf': 'pdf', 'txt': 'txt', 'json': 'json', 'csv': 'csv', 'excel': 'xlsx'}
                 file_ext = ext_map.get(fmt, fmt)
-                title = nm.get(wxid, wxid)
+                title = display_name(wxid, nm, session)
                 safe_name = ''.join(c for c in title if c.isalnum() or c in ' _-').strip() or wxid
                 ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
 
                 # HTML 特殊处理: 创建文件夹 + 图片子目录
                 if fmt == 'html':
                     folder_name = f'{safe_name}的聊天记录-HTML文件'
-                    html_dir = os.path.join(OUT, folder_name)
+                    html_dir = os.path.join(output_dir, folder_name)
                     img_dir = os.path.join(html_dir, '图片')
                     os.makedirs(img_dir, exist_ok=True)
                     path = os.path.join(html_dir, 'index.html')
                 else:
                     filename = f'{safe_name}_{ts}.{file_ext}'
-                    path = os.path.join(OUT, filename)
-                    os.makedirs(OUT, exist_ok=True)
-                self.log(f"导出到: {path}")
+                    path = os.path.join(output_dir, filename)
+                    os.makedirs(output_dir, exist_ok=True)
+                log_info("导出", f"正在写入：{path}")
 
                 try:
                     if fmt == 'txt':
                         with open(path, 'w', encoding='utf-8') as f:
                             for m in export_rows:
-                                c = m.get('message_content','') or ''
-                                t = m.get('time_str', '')
-                                lt = int(m.get('local_type',0))
-                                name = m.get('sender_display', '?')
-                                if lt in (1, 244813135921):
-                                    f.write(f"[{t}] {name}\n{c}\n\n")
-                                elif lt == 3:
-                                    f.write(f"[{t}] {name}\n[图片]\n\n")
-                                else:
-                                    f.write(f"[{t}] {name}\n[类型{lt}]\n\n")
+                                write_text_message(f, m)
                     elif fmt == 'json':
                         clean_rows = []
                         for m in export_rows:
@@ -584,18 +1040,27 @@ class App:
                         import excel_exporter
                         excel_exporter.export(export_rows, path, '我', title)
                     log_info("导出", f"完成: {path}")
-                    gui_done(f"已导出 {len(rows)} 条\n{path}")
+                    gui_done(f"已导出 {len(rows)} 条消息 · {fmt.upper()}", path)
                 except Exception as e:
                     log_error("导出", f"写入失败: {e}")
                     gui_error(str(e))
 
-            threading.Thread(target=export_task, daemon=True).start()
+            def run_export_task():
+                try:
+                    export_task()
+                except Exception as error:
+                    log_error("导出", str(error))
+                    gui_error(str(error))
 
-        fmt_var = tk.StringVar(value='html')
+            threading.Thread(target=run_export_task, daemon=True).start()
+
+        fmt_var = tk.StringVar(value='HTML')
         fmt_menu = ttk.Combobox(top, textvariable=fmt_var, state='readonly', width=10,
                                 values=['HTML','PDF','TXT','JSON','CSV','Excel'])
         fmt_menu.pack(side=tk.LEFT, padx=2)
-        ttk.Button(top, text="导出", command=lambda: do_export(fmt_var.get().lower())).pack(side=tk.LEFT)
+        export_button = ttk.Button(top, text="导出本页", style='Accent.TButton',
+                                   command=lambda: do_export(fmt_var.get().lower()))
+        export_button.pack(side=tk.LEFT)
         do_load()
 
     def run(self):
